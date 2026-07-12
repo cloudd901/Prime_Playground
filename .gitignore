@@ -1,0 +1,10 @@
+.prime_playground_storage.json
+AGENTS.md
+node_modules/
+__pycache__/
+*.py[cod]
+.playwright-cli/
+.agents/
+.codex/
+.git/
+screenshots/
