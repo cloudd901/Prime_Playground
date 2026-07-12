@@ -537,7 +537,8 @@ HTML_TEMPLATE = Template(
         <label class="row">
           <span>Speed</span>
           <span class="value"><span id="speedValue">8,010</span><span id="speedUnit"> seg/s</span></span>
-          <input id="speed" type="range" min="1" max="10010" step="10" value="8010">
+          <input id="speed" type="range" min="1" max="10010" step="1" value="8010">
+          <input id="speedNumber" type="number" min="1" max="10000" step="1" value="8010">
         </label>
         <label class="row">
           <span>Marker count</span>
@@ -845,6 +846,9 @@ HTML_TEMPLATE = Template(
         <div class="button-row single">
           <button id="screenshotButton" type="button">Capture PNG</button>
         </div>
+        <div class="button-row single">
+          <button id="recordGifButton" type="button">Record GIF</button>
+        </div>
       </fieldset>
 
       <fieldset>
@@ -969,6 +973,7 @@ HTML_TEMPLATE = Template(
       resetPathButton: document.getElementById("resetPathButton"),
       resetButton: document.getElementById("resetButton"),
       speed: document.getElementById("speed"),
+      speedNumber: document.getElementById("speedNumber"),
       speedValue: document.getElementById("speedValue"),
       speedUnit: document.getElementById("speedUnit"),
       zoom: document.getElementById("zoom"),
@@ -1046,6 +1051,7 @@ HTML_TEMPLATE = Template(
       screenshotIncludeRule: document.getElementById("screenshotIncludeRule"),
       screenshotIncludeSphere: document.getElementById("screenshotIncludeSphere"),
       screenshotButton: document.getElementById("screenshotButton"),
+      recordGifButton: document.getElementById("recordGifButton"),
       saveSettingsButton: document.getElementById("saveSettingsButton"),
       clearSettingsButton: document.getElementById("clearSettingsButton"),
       presetName: document.getElementById("presetName"),
@@ -1195,13 +1201,14 @@ HTML_TEMPLATE = Template(
       },
       screenshot: {
         title: "Screenshot Options",
-        intro: "Captures the current 3D scene as a PNG at the selected output resolution.",
+        intro: "Captures the current 3D scene as a PNG, or records the Play animation as a GIF, at the selected output resolution.",
         items: [
           ["Resolution", "Sets the PNG render size. The default is 1440p, which exports a 2560 x 1440 image."],
           ["Info placement", "Adds selected information either in a panel on the render or in a separate band below it."],
           ["Include stats", "Adds the live stats text shown in the lower-left render window."],
           ["Include rule/equations", "Adds the current rule settings, and includes axis and angle equations when Equation preset is active."],
-          ["Include sphere info", "Adds sphere-mapping radius, start axis, bounding-sphere, solid-color, and flattening details."]
+          ["Include sphere info", "Adds sphere-mapping radius, start axis, bounding-sphere, solid-color, and flattening details."],
+          ["Record GIF", "Starts the Play animation from the beginning and records frames from the current camera, including camera moves made while recording."]
         ]
       }
     };
@@ -1219,6 +1226,7 @@ HTML_TEMPLATE = Template(
       appliedPlaybackSettings: null,
       calculationPending: false,
       calculating: false,
+      recordingGif: false,
       realtimeCalculationTimer: null
     };
 
@@ -3372,20 +3380,28 @@ HTML_TEMPLATE = Template(
       return wrapped;
     }
 
-    function renderScreenshotScene(width, height) {
+    function createScreenshotRenderer(renderCanvas) {
+      const screenshotRenderer = new THREE.WebGLRenderer({
+        canvas: renderCanvas,
+        antialias: true,
+        preserveDrawingBuffer: true
+      });
+      screenshotRenderer.setPixelRatio(1);
+      screenshotRenderer.setClearColor(0x101114, 1);
+      return screenshotRenderer;
+    }
+
+    function renderScreenshotScene(width, height, renderTarget = {}) {
       updateRenderVisibility();
       controls.update();
-      const renderCanvas = document.createElement("canvas");
-      let screenshotRenderer = null;
+      const renderCanvas = renderTarget.canvas || document.createElement("canvas");
+      let screenshotRenderer = renderTarget.renderer || null;
+      const ownsRenderer = !screenshotRenderer;
       try {
-        screenshotRenderer = new THREE.WebGLRenderer({
-          canvas: renderCanvas,
-          antialias: true,
-          preserveDrawingBuffer: true
-        });
-        screenshotRenderer.setPixelRatio(1);
+        if (!screenshotRenderer) {
+          screenshotRenderer = createScreenshotRenderer(renderCanvas);
+        }
         screenshotRenderer.setSize(width, height, false);
-        screenshotRenderer.setClearColor(0x101114, 1);
 
         updateLineMaterialResolutions(width, height);
         setPointMarkerScaleForRender(height, 1);
@@ -3397,7 +3413,7 @@ HTML_TEMPLATE = Template(
       } finally {
         updateLineMaterialResolutions();
         setPointMarkerScaleForRender(canvas.clientHeight || window.innerHeight || 1, renderer.getPixelRatio());
-        if (screenshotRenderer) screenshotRenderer.dispose();
+        if (screenshotRenderer && ownsRenderer) screenshotRenderer.dispose();
       }
       return renderCanvas;
     }
@@ -3474,13 +3490,213 @@ HTML_TEMPLATE = Template(
       });
     }
 
+    function asciiBytes(text) {
+      const bytes = new Uint8Array(text.length);
+      for (let index = 0; index < text.length; index += 1) {
+        bytes[index] = text.charCodeAt(index) & 0xff;
+      }
+      return bytes;
+    }
+
+    class GifByteWriter {
+      constructor() {
+        this.parts = [];
+      }
+
+      byte(value) {
+        this.parts.push(Uint8Array.of(value & 0xff));
+      }
+
+      bytes(values) {
+        this.parts.push(values instanceof Uint8Array ? values : Uint8Array.from(values));
+      }
+
+      ascii(text) {
+        this.bytes(asciiBytes(text));
+      }
+
+      u16(value) {
+        this.bytes([value & 0xff, (value >> 8) & 0xff]);
+      }
+
+      subBlocks(bytes) {
+        for (let offset = 0; offset < bytes.length; offset += 255) {
+          const chunk = bytes.subarray(offset, Math.min(bytes.length, offset + 255));
+          this.byte(chunk.length);
+          this.bytes(chunk);
+        }
+        this.byte(0);
+      }
+
+      blob(type) {
+        return new Blob(this.parts, { type });
+      }
+    }
+
+    function gifPalette332() {
+      const redGreenLevels = [0, 18, 54, 91, 128, 166, 210, 255];
+      const blueLevels = [0, 42, 128, 255];
+      const palette = new Uint8Array(256 * 3);
+      for (let index = 0; index < 256; index += 1) {
+        const red = (index >> 5) & 7;
+        const green = (index >> 2) & 7;
+        const blue = index & 3;
+        palette[index * 3] = redGreenLevels[red];
+        palette[index * 3 + 1] = redGreenLevels[green];
+        palette[index * 3 + 2] = blueLevels[blue];
+      }
+      return palette;
+    }
+
+    function canvasToGifPaletteIndices(sourceCanvas) {
+      const context = sourceCanvas.getContext("2d", { willReadFrequently: true });
+      const image = context.getImageData(0, 0, sourceCanvas.width, sourceCanvas.height);
+      const data = image.data;
+      const indices = new Uint8Array(sourceCanvas.width * sourceCanvas.height);
+      for (let source = 0, target = 0; source < data.length; source += 4, target += 1) {
+        const alpha = data[source + 3];
+        if (alpha < 128) {
+          indices[target] = 0;
+        } else {
+          const red = Math.round(data[source] * 7 / 255);
+          const green = Math.round(data[source + 1] * 7 / 255);
+          const blue = Math.round(data[source + 2] * 3 / 255);
+          indices[target] = (red << 5) | (green << 2) | blue;
+        }
+      }
+      return indices;
+    }
+
+    function lzwEncodeGifIndices(indices, minCodeSize = 8) {
+      const clearCode = 1 << minCodeSize;
+      const endCode = clearCode + 1;
+      let nextCode = endCode + 1;
+      let codeSize = minCodeSize + 1;
+      let maxCode = (1 << codeSize) - 1;
+      let bitBuffer = 0;
+      let bitCount = 0;
+      const output = [];
+      let dictionary = new Map();
+
+      function writeCode(code) {
+        bitBuffer |= code << bitCount;
+        bitCount += codeSize;
+        while (bitCount >= 8) {
+          output.push(bitBuffer & 0xff);
+          bitBuffer >>= 8;
+          bitCount -= 8;
+        }
+        if (nextCode > maxCode && codeSize < 12) {
+          codeSize += 1;
+          maxCode = (1 << codeSize) - 1;
+        }
+      }
+
+      function resetDictionary() {
+        dictionary = new Map();
+        nextCode = endCode + 1;
+        codeSize = minCodeSize + 1;
+        maxCode = (1 << codeSize) - 1;
+      }
+
+      if (!indices.length) return new Uint8Array();
+      writeCode(clearCode);
+      let prefix = indices[0];
+      for (let index = 1; index < indices.length; index += 1) {
+        const value = indices[index];
+        const key = prefix + "," + value;
+        const knownCode = dictionary.get(key);
+        if (knownCode !== undefined) {
+          prefix = knownCode;
+          continue;
+        }
+
+        writeCode(prefix);
+        if (nextCode < 4096) {
+          dictionary.set(key, nextCode);
+          nextCode += 1;
+        } else {
+          writeCode(clearCode);
+          resetDictionary();
+        }
+        prefix = value;
+      }
+      writeCode(prefix);
+      writeCode(endCode);
+      if (bitCount > 0) output.push(bitBuffer & 0xff);
+      return Uint8Array.from(output);
+    }
+
+    class GifEncoder {
+      constructor(width, height, delayCs) {
+        this.width = width;
+        this.height = height;
+        this.delayCs = Math.max(1, Math.round(delayCs));
+        this.writer = new GifByteWriter();
+        this.closed = false;
+        this.writer.ascii("GIF89a");
+        this.writer.u16(width);
+        this.writer.u16(height);
+        this.writer.byte(0xf7);
+        this.writer.byte(0);
+        this.writer.byte(0);
+        this.writer.bytes(gifPalette332());
+        this.writer.bytes([0x21, 0xff, 0x0b]);
+        this.writer.ascii("NETSCAPE2.0");
+        this.writer.bytes([0x03, 0x01, 0x00, 0x00, 0x00]);
+      }
+
+      addFrame(frameCanvas) {
+        if (this.closed) throw new Error("GIF encoder is already closed.");
+        if (frameCanvas.width !== this.width || frameCanvas.height !== this.height) {
+          throw new Error("GIF frame dimensions changed during recording.");
+        }
+        const indices = canvasToGifPaletteIndices(frameCanvas);
+        const compressed = lzwEncodeGifIndices(indices, 8);
+        this.writer.bytes([0x21, 0xf9, 0x04, 0x00]);
+        this.writer.u16(this.delayCs);
+        this.writer.bytes([0x00, 0x00, 0x2c]);
+        this.writer.u16(0);
+        this.writer.u16(0);
+        this.writer.u16(this.width);
+        this.writer.u16(this.height);
+        this.writer.byte(0x00);
+        this.writer.byte(8);
+        this.writer.subBlocks(compressed);
+      }
+
+      finish() {
+        if (!this.closed) {
+          this.writer.byte(0x3b);
+          this.closed = true;
+        }
+        return this.writer.blob("image/gif");
+      }
+    }
+
     function screenshotFilename() {
       const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
       return "prime-playground-" + refs.screenshotResolution.value + "-" + timestamp + ".png";
     }
 
+    function gifFilename() {
+      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+      return "prime-playground-" + refs.screenshotResolution.value + "-" + timestamp + ".gif";
+    }
+
+    function downloadBlob(blob, filename) {
+      const link = document.createElement("a");
+      const url = URL.createObjectURL(blob);
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
     async function captureScreenshot() {
-      if (state.calculating) {
+      if (state.calculating || state.recordingGif) {
         flashButton(refs.screenshotButton, "Busy");
         return;
       }
@@ -3497,14 +3713,7 @@ HTML_TEMPLATE = Template(
         );
         const blob = await canvasToPngBlob(outputCanvas);
         if (!blob) throw new Error("Browser did not create a PNG blob.");
-        const link = document.createElement("a");
-        const url = URL.createObjectURL(blob);
-        link.href = url;
-        link.download = screenshotFilename();
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        downloadBlob(blob, screenshotFilename());
         refs.screenshotButton.textContent = originalText;
         flashButton(refs.screenshotButton, "Captured");
       } catch (error) {
@@ -3512,6 +3721,107 @@ HTML_TEMPLATE = Template(
         showError(error && error.message ? error.message : "Unable to capture screenshot.");
       } finally {
         refs.screenshotButton.disabled = false;
+      }
+    }
+
+    function setGifRecordingControls(active) {
+      refs.recordGifButton.disabled = active;
+      refs.screenshotButton.disabled = active;
+      refs.playButton.disabled = active;
+      refs.resetPathButton.disabled = active;
+      refs.calculateButton.disabled = active;
+    }
+
+    function makeGifFrame(width, height, metadataLines, placement, renderTarget) {
+      const sphereMaterial = sphereGuide && sphereGuide.material && !refs.solidBoundingSphere.checked
+        ? sphereGuide.material
+        : null;
+      const previousOpacity = sphereMaterial ? sphereMaterial.opacity : null;
+      if (sphereMaterial) {
+        sphereMaterial.opacity = Math.min(previousOpacity, 0.03);
+      }
+      try {
+        const renderCanvas = renderScreenshotScene(width, height, renderTarget);
+        return composeScreenshotCanvas(renderCanvas, metadataLines, placement);
+      } finally {
+        if (sphereMaterial) sphereMaterial.opacity = previousOpacity;
+      }
+    }
+
+    async function recordGif() {
+      if (state.calculating || state.recordingGif) {
+        flashButton(refs.recordGifButton, "Busy");
+        return;
+      }
+      clearError();
+      const originalText = refs.recordGifButton.textContent;
+      let gifRenderer = null;
+      try {
+        if (state.calculationPending) {
+          refs.recordGifButton.textContent = "Calculating...";
+          await calculateScene();
+        }
+        if (!activeLine || !currentPath || state.totalPoints < 2) {
+          throw new Error("Calculate a path before recording a GIF.");
+        }
+
+        state.recordingGif = true;
+        setGifRecordingControls(true);
+        refs.recordGifButton.textContent = "Recording...";
+
+        const { width, height } = screenshotResolution();
+        const frameRate = 12;
+        const frameInterval = 1000 / frameRate;
+        const delayCs = 100 / frameRate;
+        const metadataLines = screenshotMetadataLines();
+        const placement = refs.screenshotInfoPlacement.value;
+        const renderCanvas = document.createElement("canvas");
+        gifRenderer = createScreenshotRenderer(renderCanvas);
+        const renderTarget = { canvas: renderCanvas, renderer: gifRenderer };
+        let encoder = null;
+        let frameCount = 0;
+
+        function captureGifFrame() {
+          const frameCanvas = makeGifFrame(width, height, metadataLines, placement, renderTarget);
+          if (!encoder) {
+            encoder = new GifEncoder(frameCanvas.width, frameCanvas.height, delayCs);
+          }
+          encoder.addFrame(frameCanvas);
+          frameCount += 1;
+          refs.recordGifButton.textContent = "Recording " + formatCount(frameCount);
+        }
+
+        setDrawCount(2);
+        startPlayback();
+        captureGifFrame();
+        let lastFrameTime = performance.now();
+        while (state.playing || state.drawCursor < state.totalPoints) {
+          await nextFrame();
+          const now = performance.now();
+          const finished = state.drawCursor >= state.totalPoints;
+          if (finished || now - lastFrameTime >= frameInterval) {
+            captureGifFrame();
+            lastFrameTime = now;
+            await nextFrame();
+          }
+        }
+
+        if (!encoder) throw new Error("No GIF frames were recorded.");
+        refs.recordGifButton.textContent = "Encoding...";
+        await nextFrame();
+        downloadBlob(encoder.finish(), gifFilename());
+        refs.recordGifButton.textContent = originalText;
+        flashButton(refs.recordGifButton, "Recorded");
+      } catch (error) {
+        refs.recordGifButton.textContent = originalText;
+        showError(error && error.message ? error.message : "Unable to record GIF.");
+      } finally {
+        if (gifRenderer) gifRenderer.dispose();
+        state.recordingGif = false;
+        state.playing = false;
+        refs.playButton.textContent = "Play";
+        setGifRecordingControls(false);
+        updateRenderVisibility();
       }
     }
 
@@ -3767,9 +4077,22 @@ HTML_TEMPLATE = Template(
       refreshStatsText();
     }
 
-    function updateLabels() {
+    function updateLabels({ syncSpeedNumber = true } = {}) {
       refs.speedValue.textContent = isInstantSpeed() ? "Instant" : formatCount(Number(refs.speed.value));
       refs.speedUnit.textContent = isInstantSpeed() ? "" : " seg/s";
+      if (isInstantSpeed() && syncSpeedNumber) {
+        refs.speedNumber.value = "";
+        refs.speedNumber.placeholder = "Instant";
+        refs.speedNumber.title = "Move the speed slider left from Instant to type an exact speed.";
+        refs.speedNumber.disabled = true;
+      } else if (!isInstantSpeed()) {
+        refs.speedNumber.disabled = false;
+        refs.speedNumber.placeholder = "";
+        refs.speedNumber.title = "";
+        if (syncSpeedNumber) {
+          refs.speedNumber.value = String(Math.round(Number(refs.speed.value)));
+        }
+      }
       refs.zoomValue.textContent = Number(refs.zoom.value).toFixed(2);
       refs.limitValue.textContent = formatCount(activeLimit());
       refs.turnDegreeValue.textContent = refs.turnDegree.value;
@@ -3784,15 +4107,7 @@ HTML_TEMPLATE = Template(
     }
 
     function speedStepForTotal(totalPoints) {
-      const finiteMax = Math.max(1, totalPoints - 1);
-      if (finiteMax <= 250) return 1;
-      if (finiteMax <= 500) return 5;
-      if (finiteMax <= 2500) return 10;
-      if (finiteMax <= 10000) return 25;
-      if (finiteMax <= 50000) return 100;
-      if (finiteMax <= 250000) return 500;
-      if (finiteMax <= 1000000) return 1000;
-      return Math.max(1000, Math.ceil(finiteMax / 250000) * 1000);
+      return 1;
     }
 
     function configureSpeedRange() {
@@ -3800,18 +4115,35 @@ HTML_TEMPLATE = Template(
       const previousValue = Number(refs.speed.value);
       const baseFiniteMax = Math.max(1, state.totalPoints - 1);
       const step = speedStepForTotal(state.totalPoints);
-      const min = baseFiniteMax < 10 ? 1 : 10;
+      const min = 1;
       const snappedFiniteMax = min + Math.ceil(Math.max(0, baseFiniteMax - min) / step) * step;
       const instantValue = snappedFiniteMax + step;
       refs.speed.min = String(min);
       refs.speed.step = String(step);
       refs.speed.max = String(instantValue);
       refs.speed.dataset.finiteMax = String(snappedFiniteMax);
+      refs.speedNumber.min = String(min);
+      refs.speedNumber.step = "1";
+      refs.speedNumber.max = String(snappedFiniteMax);
       if (wasInstant) {
         refs.speed.value = refs.speed.max;
       } else {
         refs.speed.value = String(Math.max(min, Math.min(previousValue, snappedFiniteMax)));
       }
+      updateLabels();
+    }
+
+    function normalizeSpeedNumberInput() {
+      const parsed = Number(refs.speedNumber.value);
+      const min = Number(refs.speed.min) || 1;
+      const max = Number(refs.speed.dataset.finiteMax || refs.speed.max) || min;
+      if (!Number.isFinite(parsed)) {
+        refs.speedNumber.value = String(Math.round(Math.min(Math.max(Number(refs.speed.value) || min, min), max)));
+        return;
+      }
+      const clamped = Math.round(Math.min(Math.max(parsed, min), max));
+      refs.speed.value = String(clamped);
+      refs.speedNumber.value = String(clamped);
       updateLabels();
     }
 
@@ -3842,7 +4174,7 @@ HTML_TEMPLATE = Template(
     }
 
     async function togglePlay() {
-      if (state.calculating) return;
+      if (state.calculating || state.recordingGif) return;
       if (state.playing) {
         state.playing = false;
         refs.playButton.textContent = "Play";
@@ -3964,6 +4296,15 @@ HTML_TEMPLATE = Template(
     refs.speed.addEventListener("input", () => {
       updateLabels();
     });
+    refs.speedNumber.addEventListener("input", () => {
+      const parsed = Number(refs.speedNumber.value);
+      if (!Number.isFinite(parsed)) return;
+      const min = Number(refs.speed.min) || 1;
+      const max = Number(refs.speed.dataset.finiteMax || refs.speed.max) || min;
+      refs.speed.value = String(Math.round(Math.min(Math.max(parsed, min), max)));
+      updateLabels({ syncSpeedNumber: false });
+    });
+    refs.speedNumber.addEventListener("change", normalizeSpeedNumberInput);
     refs.zoom.addEventListener("input", () => {
       updateLabels();
       applyZoom(true);
@@ -4183,6 +4524,7 @@ HTML_TEMPLATE = Template(
       rebuildRendererForPerformance();
     });
     refs.screenshotButton.addEventListener("click", captureScreenshot);
+    refs.recordGifButton.addEventListener("click", recordGif);
 
     refs.saveSettingsButton.addEventListener("click", () => {
       if (saveCurrentSettings()) flashButton(refs.saveSettingsButton, "Saved");

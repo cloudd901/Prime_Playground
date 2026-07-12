@@ -4,6 +4,8 @@ Prime Playground is a Python-generated interactive 3D visualization tool for cre
 
 ## Screenshots
 
+![Prime Playground GIF recording](screenshots/prime-playground-recording-1.gif)
+
 ![Prime Playground main window](screenshots/00_MainWindow.png)
 
 ![Prime Playground screenshot 1](screenshots/prime-playground-screenshot-1.png)
